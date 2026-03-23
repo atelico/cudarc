@@ -648,16 +648,7 @@ impl CudaContext {
     /// This will swap the calling context to multi stream mode [CudaContext::is_in_multi_stream_mode()].
     /// If the context is not already in multiple stream mode, then this function will also call [CudaContext::synchronize()].
     pub fn new_stream(self: &Arc<Self>) -> Result<Arc<CudaStream>, DriverError> {
-        self.bind_to_thread()?;
-        let prev_num_streams = self.num_streams.fetch_add(1, Ordering::Relaxed);
-        if prev_num_streams == 0 && self.is_event_tracking() {
-            self.synchronize()?;
-        }
-        let cu_stream = result::stream::create(result::stream::StreamKind::NonBlocking)?;
-        Ok(Arc::new(CudaStream {
-            cu_stream,
-            ctx: self.clone(),
-        }))
+        self.new_stream_with_priority(0)
     }
 
     /// Create a new [sys::CUstream_flags::CU_STREAM_NON_BLOCKING] stream with the
@@ -765,7 +756,19 @@ impl CudaStream {
 /// This object is thread safe.
 #[derive(Debug)]
 pub struct CudaSlice<T> {
-    /// Raw CUDA device pointer. Public for direct `cuMemcpyDtoDAsync` bypassing events.
+    /// Raw CUDA device pointer.
+    ///
+    /// This is public for advanced use cases like direct `cuMemcpyDtoDAsync` calls
+    /// that bypass cudarc's event tracking.
+    ///
+    /// # Safety
+    ///
+    /// The pointer is owned by the `CudaSlice` and will be freed when it is dropped.
+    /// The caller **must** ensure that this pointer is not used after the `CudaSlice`
+    /// has been dropped, otherwise it will be a dangling pointer.
+    ///
+    /// The caller is also responsible for all synchronization when using this pointer.
+    /// Using this pointer directly bypasses cudarc's automatic stream synchronization.
     pub cu_device_ptr: sys::CUdeviceptr,
     pub(crate) len: usize,
     pub(crate) read: Option<CudaEvent>,

@@ -649,9 +649,13 @@ pub mod stream {
 
     /// Queries the range of stream priorities for the current context.
     ///
-    /// Returns `(least_priority, greatest_priority)` where numerically smaller
-    /// values indicate higher priority. If the device does not support stream
-    /// priorities, both values will be 0.
+    /// Returns `(least_priority, greatest_priority)` matching the CUDA driver
+    /// API parameter order. Note that in CUDA, numerically **smaller** values
+    /// mean **higher** priority, so `greatest_priority <= least_priority`.
+    /// For example, a return value of `(0, -5)` means priority -5 is the
+    /// highest and 0 is the lowest.
+    ///
+    /// If the device does not support stream priorities, both values will be 0.
     ///
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__CTX.html#group__CUDA__CTX_1g137920ab61a71be6ce67f32ba4f72354)
     pub fn get_priority_range() -> Result<(i32, i32), DriverError> {
