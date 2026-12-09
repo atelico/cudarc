@@ -6,6 +6,8 @@ pub(crate) mod graph;
 pub(crate) mod launch;
 pub(crate) mod profile;
 pub(crate) mod unified_memory;
+#[cfg(all(feature = "cublas", not(feature = "no-std")))]
+mod workspace_graph;
 
 pub use self::core::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,

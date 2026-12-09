@@ -1,3 +1,6 @@
+#[cfg(all(feature = "cublas", not(feature = "no-std")))]
+use std::sync::{Mutex, RwLock};
+
 use crate::driver::{
     result::{self, DriverError},
     sys::{self, CUfunc_cache_enum, CUfunction_attribute_enum},
@@ -691,6 +694,14 @@ pub struct CudaStream {
     pub(crate) cu_stream: sys::CUstream,
     pub(crate) ctx: Arc<CudaContext>,
     pub(crate) owned: bool,
+    #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+    workspace_allocations: Mutex<Vec<(sys::CUdeviceptr, bool)>>,
+    #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+    blas_submission_gate: RwLock<bool>,
+    #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+    pub(super) blas_capture: Mutex<Option<u64>>,
+    #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+    blas_replay_failed: AtomicBool,
 }
 
 unsafe impl Send for CudaStream {}
@@ -706,6 +717,20 @@ impl Eq for CudaStream {}
 
 impl Drop for CudaStream {
     fn drop(&mut self) {
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        if let Some(id) = self
+            .blas_capture
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            // CUDA did not report an ended capture. Do not enqueue workspace frees
+            // against a stream that may still participate in it.
+            super::workspace_graph::abandon(id);
+        } else {
+            self.release_workspace_allocations();
+        }
+
         if !self.owned {
             return;
         }
@@ -727,6 +752,14 @@ impl CudaContext {
             cu_stream: std::ptr::null_mut(),
             ctx: self.clone(),
             owned: false,
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace_allocations: Mutex::default(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_submission_gate: RwLock::new(false),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_capture: Mutex::new(None),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_replay_failed: AtomicBool::new(false),
         })
     }
 
@@ -737,6 +770,14 @@ impl CudaContext {
             cu_stream: 0x2 as _,
             ctx: self.clone(),
             owned: false,
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace_allocations: Mutex::default(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_submission_gate: RwLock::new(false),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_capture: Mutex::new(None),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_replay_failed: AtomicBool::new(false),
         })
     }
 
@@ -759,6 +800,14 @@ impl CudaContext {
             cu_stream,
             ctx: self.clone(),
             owned: false,
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace_allocations: Mutex::default(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_submission_gate: RwLock::new(false),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_capture: Mutex::new(None),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_replay_failed: AtomicBool::new(false),
         })
     }
 
@@ -777,6 +826,14 @@ impl CudaContext {
             cu_stream,
             ctx: self.clone(),
             owned: true,
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace_allocations: Mutex::default(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_submission_gate: RwLock::new(false),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_capture: Mutex::new(None),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_replay_failed: AtomicBool::new(false),
         }))
     }
 
@@ -805,7 +862,148 @@ impl CudaContext {
             cu_stream,
             ctx: self.clone(),
             owned: true,
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace_allocations: Mutex::default(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_submission_gate: RwLock::new(false),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_capture: Mutex::new(None),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_replay_failed: AtomicBool::new(false),
         }))
+    }
+}
+
+#[cfg(all(feature = "cublas", not(feature = "no-std")))]
+impl CudaStream {
+    /// Coordinate a host-side BLAS submission with user-workspace changes
+    /// and graph replay on this stream. The callback must not reenter the gate.
+    #[inline]
+    pub fn with_blas_submission<T>(&self, submit: impl FnOnce() -> T) -> T {
+        self.with_blas_mode(|_| submit())
+    }
+
+    fn with_blas_mode<T>(&self, submit: impl FnOnce(bool) -> T) -> T {
+        let state = self
+            .blas_submission_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if *state {
+            drop(state);
+            let _state = self
+                .blas_submission_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            submit(true)
+        } else {
+            submit(false)
+        }
+    }
+
+    /// Serialize configuration and switch to exclusive submission on success.
+    /// The callback must not reenter the gate.
+    pub fn configure_blas_submission<T, E>(
+        &self,
+        configure: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut state = self
+            .blas_submission_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = configure()?;
+        *state = true;
+        Ok(result)
+    }
+
+    pub(super) fn lock_blas_submission(&self) -> std::sync::RwLockWriteGuard<'_, bool> {
+        self.blas_submission_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn check_blas_replay(&self) -> Result<(), DriverError> {
+        if self.blas_replay_failed.load(Ordering::Acquire) {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_LAUNCH_FAILED));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_blas_replay(&self) {
+        self.blas_replay_failed.store(true, Ordering::Release);
+    }
+
+    /// Submit cuBLAS work and retain its stream if typed graph capture is active.
+    /// The callback must not enter another workspace setter or graph launch.
+    pub fn with_tracked_blas_submission<T>(
+        self: &Arc<Self>,
+        submit: impl FnOnce() -> T,
+    ) -> Result<T, DriverError> {
+        self.with_blas_mode(|explicit| {
+            self.check_blas_replay()?;
+            if !explicit || !super::workspace_graph::has_active() {
+                return Ok(submit());
+            }
+            let capture = self
+                .blas_capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if capture.is_some() {
+                // The graph will retain its origin regardless of this submission.
+                // Hold the registration until the call has recorded its kernels.
+                return Ok(submit());
+            }
+            drop(capture);
+            let mut submit = Some(submit);
+            let captured = super::workspace_graph::during_capture(
+                self,
+                std::iter::once(self.clone()),
+                || submit.take().unwrap()(),
+            )?;
+            Ok(captured.unwrap_or_else(|| submit.take().unwrap()()))
+        })
+    }
+
+    pub(crate) fn retain_blas_workspace(&self, allocation: CudaSlice<u8>) {
+        debug_assert!(std::ptr::eq(self, &*allocation.stream));
+        debug_assert!(!allocation.non_owning);
+        let sync_owned = allocation.sync_owned;
+        let mut workspaces = self
+            .workspace_allocations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        workspaces.push((allocation.leak(), sync_owned));
+    }
+
+    fn release_workspace_allocations(&mut self) {
+        let allocations = self
+            .workspace_allocations
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        if allocations.is_empty() {
+            return;
+        }
+        if let Err(error) = self.ctx.bind_to_thread() {
+            self.ctx.record_err::<()>(Err(error));
+            return;
+        }
+        // Asynchronous frees follow already enqueued graph launches and eager work.
+        // Raw synchronous allocations require a successful stream drain first.
+        let has_async = self.ctx.has_async_alloc;
+        if allocations.iter().any(|(_, sync)| *sync || !has_async) {
+            if let Err(error) = unsafe { result::stream::synchronize(self.cu_stream) } {
+                self.ctx.record_err::<()>(Err(error));
+                return;
+            }
+        }
+        for (pointer, sync_owned) in allocations.drain(..) {
+            self.ctx.record_err(unsafe {
+                if sync_owned || !has_async {
+                    result::free_sync(pointer)
+                } else {
+                    result::free_async(pointer, self.cu_stream)
+                }
+            });
+        }
     }
 }
 
@@ -819,6 +1017,14 @@ impl CudaStream {
             cu_stream,
             ctx: self.ctx.clone(),
             owned: true,
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace_allocations: Mutex::default(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_submission_gate: RwLock::new(false),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_capture: Mutex::new(None),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            blas_replay_failed: AtomicBool::new(false),
         });
         stream.join(self)?;
         Ok(stream)

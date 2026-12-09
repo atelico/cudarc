@@ -23,6 +23,8 @@ pub struct CudaGraph {
     cu_graph: sys::CUgraph,
     cu_graph_exec: sys::CUgraphExec,
     stream: Arc<CudaStream>,
+    #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+    workspace: Option<super::workspace_graph::JoinedWorkspaces>,
 }
 
 impl Drop for CudaGraph {
@@ -45,7 +47,20 @@ impl CudaStream {
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html#group__CUDA__STREAM_1g767167da0bbf07157dc20b6c258a2143)
     pub fn begin_capture(&self, mode: sys::CUstreamCaptureMode) -> Result<(), DriverError> {
         self.ctx.bind_to_thread()?;
-        unsafe { result::stream::begin_capture(self.cu_stream, mode) }
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        let _submission = self.lock_blas_submission();
+        unsafe { result::stream::begin_capture(self.cu_stream, mode) }?;
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        if let Err(error) = super::workspace_graph::register(self) {
+            if let Ok(graph) = unsafe { result::stream::end_capture(self.cu_stream) } {
+                if !graph.is_null() {
+                    self.ctx
+                        .record_err(unsafe { result::graph::destroy(graph) });
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html#group__CUDA__STREAM_1g03dab8b2ba76b00718955177a929970c)
@@ -57,10 +72,22 @@ impl CudaStream {
         flags: sys::CUgraphInstantiate_flags,
     ) -> Result<Option<CudaGraph>, DriverError> {
         self.ctx.bind_to_thread()?;
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        let (cu_graph, owners) = super::workspace_graph::finish(self)?;
+        #[cfg(not(all(feature = "cublas", not(feature = "no-std"))))]
         let cu_graph = unsafe { result::stream::end_capture(self.cu_stream) }?;
         if cu_graph.is_null() {
             return Ok(None);
         }
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        let workspace = match super::workspace_graph::JoinedWorkspaces::new(self, owners) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.ctx
+                    .record_err(unsafe { result::graph::destroy(cu_graph) });
+                return Err(error);
+            }
+        };
         let cu_graph_exec = match unsafe { result::graph::instantiate(cu_graph, flags) } {
             Ok(exec) => exec,
             Err(error) => {
@@ -73,6 +100,8 @@ impl CudaStream {
             cu_graph,
             cu_graph_exec,
             stream: self.clone(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace,
         }))
     }
 
@@ -84,10 +113,88 @@ impl CudaStream {
 }
 
 impl CudaGraph {
+    /// Update this executable graph from a capture on the same stream.
+    /// An incompatible topology leaves the original executable intact.
+    /// Previous launches complete before their workspace ownership is released.
+    pub fn update(&mut self, mut replacement: Self) -> Result<(), DriverError> {
+        if !Arc::ptr_eq(&self.stream, &replacement.stream) {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
+        self.stream.synchronize()?;
+
+        use sys::CUgraphExecUpdateResult::CU_GRAPH_EXEC_UPDATE_SUCCESS;
+        #[cfg(any(
+            feature = "cuda-11040",
+            feature = "cuda-11050",
+            feature = "cuda-11060",
+            feature = "cuda-11070",
+            feature = "cuda-11080"
+        ))]
+        let update_result = {
+            let mut result = CU_GRAPH_EXEC_UPDATE_SUCCESS;
+            let mut error_node = core::ptr::null_mut();
+            // Both graphs are live and bound to the current stream's context.
+            unsafe {
+                sys::cuGraphExecUpdate(
+                    self.cu_graph_exec,
+                    replacement.cu_graph,
+                    &mut error_node,
+                    &mut result,
+                )
+            }
+            .result()?;
+            result
+        };
+        #[cfg(not(any(
+            feature = "cuda-11040",
+            feature = "cuda-11050",
+            feature = "cuda-11060",
+            feature = "cuda-11070",
+            feature = "cuda-11080"
+        )))]
+        let update_result = {
+            let mut info = sys::CUgraphExecUpdateResultInfo {
+                result: CU_GRAPH_EXEC_UPDATE_SUCCESS,
+                errorNode: core::ptr::null_mut(),
+                errorFromNode: core::ptr::null_mut(),
+            };
+            // Both graphs are live and bound to the current stream's context.
+            unsafe {
+                sys::cuGraphExecUpdate_v2(self.cu_graph_exec, replacement.cu_graph, &mut info)
+            }
+            .result()?;
+            info.result
+        };
+        if update_result != CU_GRAPH_EXEC_UPDATE_SUCCESS {
+            return Err(DriverError(
+                sys::CUresult::CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+            ));
+        }
+
+        core::mem::swap(&mut self.cu_graph, &mut replacement.cu_graph);
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        core::mem::swap(&mut self.workspace, &mut replacement.workspace);
+        Ok(())
+    }
+
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html#group__CUDA__GRAPH_1g6b2dceb3901e71a390d2bd8b0491e471)
     pub fn launch(&self) -> Result<(), DriverError> {
         self.stream.ctx.bind_to_thread()?;
-        unsafe { result::graph::launch(self.cu_graph_exec, self.stream.cu_stream) }
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        {
+            if let Some(workspace) = &self.workspace {
+                return workspace.launch(self.cu_graph_exec);
+            }
+            self.stream.with_blas_submission(|| {
+                self.stream.check_blas_replay()?;
+                super::workspace_graph::reject_captured_launch(&self.stream)?;
+                unsafe { result::graph::launch(self.cu_graph_exec, self.stream.cu_stream) }
+            })
+        }
+        #[cfg(not(all(feature = "cublas", not(feature = "no-std"))))]
+        unsafe {
+            result::graph::launch(self.cu_graph_exec, self.stream.cu_stream)
+        }
     }
 
     /// Pre-uploads the graph's resources to the device so that the
