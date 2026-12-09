@@ -24,7 +24,9 @@ fn invalid_capture() -> DriverError {
 }
 
 fn capture_id(stream: &CudaStream) -> Result<Option<u64>, DriverError> {
-    stream.context().bind_to_thread()?;
+    // A status query must neither consume nor fail on a deferred error: callers
+    // use it to decide whether a registration can be retired.
+    stream.context().bind_to_thread_unchecked()?;
     let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
     let mut id = 0;
     #[cfg(any(
@@ -137,6 +139,17 @@ pub(super) fn abandon(id: u64) {
     }
 }
 
+/// Destroys a graph ended for a capture that cannot be returned.
+fn destroy_ended(stream: &CudaStream, graph: Result<sys::CUgraph, DriverError>) {
+    if let Ok(handle) = graph {
+        if !handle.is_null() {
+            stream
+                .context()
+                .record_err(unsafe { result::graph::destroy(handle) });
+        }
+    }
+}
+
 pub(super) fn finish(
     stream: &CudaStream,
 ) -> Result<(sys::CUgraph, Vec<Arc<CudaStream>>), DriverError> {
@@ -148,9 +161,20 @@ pub(super) fn finish(
         let graph = unsafe { result::stream::end_capture(stream.cu_stream()) }?;
         return Ok((graph, Vec::new()));
     };
-    let capture = {
-        let captures = CAPTURES.lock().unwrap_or_else(|err| err.into_inner());
-        captures.get(&id).cloned().ok_or_else(invalid_capture)?
+    let capture = CAPTURES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&id)
+        .cloned();
+    let Some(capture) = capture else {
+        // The registration is gone (abandoned with its owners): still end the
+        // capture so the stream does not stay capturing.
+        *current = None;
+        drop(current);
+        destroy_ended(stream, unsafe {
+            result::stream::end_capture(stream.cu_stream())
+        });
+        return Err(invalid_capture());
     };
     let mut owners = capture.owners.lock().unwrap_or_else(|err| err.into_inner());
     let graph = unsafe { result::stream::end_capture(stream.cu_stream()) };
@@ -186,11 +210,16 @@ pub(super) fn finish(
         }
         return graph.map(|handle| (handle, Vec::new()));
     }
-    let collected = owners.take().ok_or_else(invalid_capture)?;
+    let collected = owners.take();
     *current = None;
     drop(owners);
     drop(current);
     retire(id);
+    let Some(collected) = collected else {
+        // Abandoned while capturing: no workspace owners to hand to a graph.
+        destroy_ended(stream, graph);
+        return Err(invalid_capture());
+    };
     graph.map(|handle| (handle, collected.into_values().collect()))
 }
 

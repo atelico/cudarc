@@ -395,6 +395,14 @@ impl CudaContext {
     /// Binds this context to the calling thread. Calling this is key for thread safety.
     pub fn bind_to_thread(&self) -> Result<(), DriverError> {
         self.check_err()?;
+        self.bind_to_thread_unchecked()
+    }
+
+    /// Binds this context to the calling thread without reporting a deferred error.
+    ///
+    /// For calls that must run even when an earlier error is pending, such as
+    /// ending a capture; the deferred error stays recorded.
+    pub(crate) fn bind_to_thread_unchecked(&self) -> Result<(), DriverError> {
         if match result::ctx::get_current()? {
             Some(curr_ctx) => curr_ctx != self.cu_ctx,
             None => true,

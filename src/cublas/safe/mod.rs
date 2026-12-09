@@ -126,9 +126,12 @@ impl CudaBlas {
                 sys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED,
             ));
         }
-        let status = stream
-            .capture_status()
-            .map_err(|_| CublasError(sys::cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED))?;
+        // A driver failure here is usually a deferred error the status query
+        // reported; record it again so the next driver call still sees it.
+        let status = stream.capture_status().map_err(|error| {
+            stream.context().record_err::<()>(Err(error));
+            CublasError(sys::cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED)
+        })?;
         if status != driver_sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
             return Err(CublasError(
                 sys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED,
@@ -163,10 +166,15 @@ impl CudaBlas {
         {
             install(*ptr)?;
         } else {
-            let buffer = self
-                .stream
-                .alloc_zeros::<u8>(bytes)
-                .map_err(|_| CublasError(sys::cublasStatus_t::CUBLAS_STATUS_ALLOC_FAILED))?;
+            let buffer = self.stream.alloc_zeros::<u8>(bytes).map_err(|error| {
+                // ALLOC_FAILED states an out-of-memory; any other driver
+                // error (often a deferred one the allocation reported) is
+                // recorded again so the next driver call still sees it.
+                if error.0 != driver_sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+                    self.stream.context().record_err::<()>(Err(error));
+                }
+                CublasError(sys::cublasStatus_t::CUBLAS_STATUS_ALLOC_FAILED)
+            })?;
             let (ptr, guard) = buffer.device_ptr(&self.stream);
             install(ptr)?;
             drop(guard);
