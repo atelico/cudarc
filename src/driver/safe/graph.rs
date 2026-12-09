@@ -23,6 +23,8 @@ pub struct CudaGraph {
     cu_graph: sys::CUgraph,
     cu_graph_exec: sys::CUgraphExec,
     stream: Arc<CudaStream>,
+    #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+    workspace: Option<super::workspace_graph::JoinedWorkspaces>,
 }
 
 impl Drop for CudaGraph {
@@ -45,22 +47,67 @@ impl CudaStream {
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html#group__CUDA__STREAM_1g767167da0bbf07157dc20b6c258a2143)
     pub fn begin_capture(&self, mode: sys::CUstreamCaptureMode) -> Result<(), DriverError> {
         self.ctx.bind_to_thread()?;
-        unsafe { result::stream::begin_capture(self.cu_stream, mode) }
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        let _submission = self.lock_blas_submission();
+        unsafe { result::stream::begin_capture(self.cu_stream, mode) }?;
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        if let Err(error) = super::workspace_graph::register(self) {
+            if let Ok(graph) = unsafe { result::stream::end_capture(self.cu_stream) } {
+                if !graph.is_null() {
+                    self.ctx
+                        .record_err(unsafe { result::graph::destroy(graph) });
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html#group__CUDA__STREAM_1g03dab8b2ba76b00718955177a929970c)
     ///
     /// `flags` is passed to [cuGraphInstantiate](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html#group__CUDA__GRAPH_1gb53b435e178cccfa37ac87285d2c3fa1)
     /// Pass `sys::CUgraphInstantiate_flags(0)` for default behavior, or combine flags with `|`.
+    ///
+    /// The capture ends even when the context holds a deferred error (frees
+    /// inside a broken capture record `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`).
+    /// When ending fails, that error is returned; a deferred capture error is
+    /// dropped with it and any other deferred error is recorded again. When
+    /// ending succeeds, a deferred error is recorded again for the next call.
     pub fn end_capture(
         self: &Arc<Self>,
         flags: sys::CUgraphInstantiate_flags,
     ) -> Result<Option<CudaGraph>, DriverError> {
-        self.ctx.bind_to_thread()?;
+        let deferred = self.ctx.check_err().err();
+        let ended = self.end_bound_capture(flags);
+        if let Some(earlier) = deferred {
+            if ended.is_ok() || !is_capture_error(earlier) {
+                self.ctx.record_err::<()>(Err(earlier));
+            }
+        }
+        ended
+    }
+
+    fn end_bound_capture(
+        self: &Arc<Self>,
+        flags: sys::CUgraphInstantiate_flags,
+    ) -> Result<Option<CudaGraph>, DriverError> {
+        self.ctx.bind_to_thread_unchecked()?;
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        let (cu_graph, owners) = super::workspace_graph::finish(self)?;
+        #[cfg(not(all(feature = "cublas", not(feature = "no-std"))))]
         let cu_graph = unsafe { result::stream::end_capture(self.cu_stream) }?;
         if cu_graph.is_null() {
             return Ok(None);
         }
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        let workspace = match super::workspace_graph::JoinedWorkspaces::new(self, owners) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.ctx
+                    .record_err(unsafe { result::graph::destroy(cu_graph) });
+                return Err(error);
+            }
+        };
         let cu_graph_exec = match unsafe { result::graph::instantiate(cu_graph, flags) } {
             Ok(exec) => exec,
             Err(error) => {
@@ -73,6 +120,8 @@ impl CudaStream {
             cu_graph,
             cu_graph_exec,
             stream: self.clone(),
+            #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+            workspace,
         }))
     }
 
@@ -83,11 +132,113 @@ impl CudaStream {
     }
 }
 
+/// Errors that belong to a stream capture rather than to the context.
+fn is_capture_error(error: DriverError) -> bool {
+    use sys::CUresult as Code;
+    matches!(
+        error.0,
+        Code::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
+            | Code::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED
+            | Code::CUDA_ERROR_STREAM_CAPTURE_MERGE
+            | Code::CUDA_ERROR_STREAM_CAPTURE_UNMATCHED
+            | Code::CUDA_ERROR_STREAM_CAPTURE_UNJOINED
+            | Code::CUDA_ERROR_STREAM_CAPTURE_ISOLATION
+            | Code::CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
+            | Code::CUDA_ERROR_CAPTURED_EVENT
+            | Code::CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD
+    )
+}
+
 impl CudaGraph {
+    /// Update this executable graph from a capture on the same stream.
+    /// An incompatible topology leaves the original executable intact.
+    /// Previous launches complete before their workspace ownership is released.
+    pub fn update(&mut self, mut replacement: Self) -> Result<(), DriverError> {
+        if !Arc::ptr_eq(&self.stream, &replacement.stream) {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
+        self.stream.synchronize()?;
+
+        use sys::CUgraphExecUpdateResult::CU_GRAPH_EXEC_UPDATE_SUCCESS;
+        #[cfg(any(
+            feature = "cuda-11040",
+            feature = "cuda-11050",
+            feature = "cuda-11060",
+            feature = "cuda-11070",
+            feature = "cuda-11080"
+        ))]
+        let update_result = {
+            let mut result = CU_GRAPH_EXEC_UPDATE_SUCCESS;
+            let mut error_node = core::ptr::null_mut();
+            // Both graphs are live and bound to the current stream's context.
+            unsafe {
+                sys::cuGraphExecUpdate(
+                    self.cu_graph_exec,
+                    replacement.cu_graph,
+                    &mut error_node,
+                    &mut result,
+                )
+            }
+            .result()?;
+            result
+        };
+        #[cfg(not(any(
+            feature = "cuda-11040",
+            feature = "cuda-11050",
+            feature = "cuda-11060",
+            feature = "cuda-11070",
+            feature = "cuda-11080"
+        )))]
+        let update_result = {
+            let mut info = sys::CUgraphExecUpdateResultInfo {
+                result: CU_GRAPH_EXEC_UPDATE_SUCCESS,
+                errorNode: core::ptr::null_mut(),
+                errorFromNode: core::ptr::null_mut(),
+            };
+            // Both graphs are live and bound to the current stream's context.
+            unsafe {
+                sys::cuGraphExecUpdate_v2(self.cu_graph_exec, replacement.cu_graph, &mut info)
+            }
+            .result()?;
+            info.result
+        };
+        if update_result != CU_GRAPH_EXEC_UPDATE_SUCCESS {
+            return Err(DriverError(
+                sys::CUresult::CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+            ));
+        }
+
+        core::mem::swap(&mut self.cu_graph, &mut replacement.cu_graph);
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        core::mem::swap(&mut self.workspace, &mut replacement.workspace);
+        Ok(())
+    }
+
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html#group__CUDA__GRAPH_1g6b2dceb3901e71a390d2bd8b0491e471)
+    ///
+    /// With the `cublas` feature, launching into a stream that is itself
+    /// capturing (while a typed capture is registered), or into a graph whose
+    /// joined workspace streams are capturing, returns
+    /// `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` instead of recording the
+    /// launch: a nested launch would not carry the workspace ownership of
+    /// this graph into the outer capture.
     pub fn launch(&self) -> Result<(), DriverError> {
         self.stream.ctx.bind_to_thread()?;
-        unsafe { result::graph::launch(self.cu_graph_exec, self.stream.cu_stream) }
+        #[cfg(all(feature = "cublas", not(feature = "no-std")))]
+        {
+            if let Some(workspace) = &self.workspace {
+                return workspace.launch(self.cu_graph_exec);
+            }
+            self.stream.with_blas_submission(|| {
+                self.stream.check_blas_replay()?;
+                super::workspace_graph::reject_captured_launch(&self.stream)?;
+                unsafe { result::graph::launch(self.cu_graph_exec, self.stream.cu_stream) }
+            })
+        }
+        #[cfg(not(all(feature = "cublas", not(feature = "no-std"))))]
+        unsafe {
+            result::graph::launch(self.cu_graph_exec, self.stream.cu_stream)
+        }
     }
 
     /// Pre-uploads the graph's resources to the device so that the
@@ -163,6 +314,68 @@ mod tests {
             graph.launch().unwrap();
             assert_eq!(stream.clone_dtoh(&data).unwrap(), [0; 4]);
         }
+    }
+
+    /// A free inside a broken capture records CAPTURE_INVALIDATED on the
+    /// context. Ending the capture must still end it, drop that error, and
+    /// leave the stream usable for eager work and a new capture.
+    #[test]
+    fn test_broken_capture_ends_despite_deferred_error() {
+        let ctx = CudaContext::new(0).unwrap();
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().unwrap();
+        let mut data = stream.clone_htod(&[1u32; 4]).unwrap();
+        let doomed = stream.clone_htod(&[3u32; 4]).unwrap();
+        stream.synchronize().unwrap();
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .unwrap();
+        // Synchronizing a capturing stream is not allowed and invalidates it.
+        assert!(stream.synchronize().is_err());
+        drop(doomed);
+        assert!(matches!(
+            stream.end_capture(Flags(0)),
+            Err(DriverError(
+                sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED
+            ))
+        ));
+        assert_eq!(
+            stream.capture_status().unwrap(),
+            sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+        );
+        ctx.check_err().unwrap();
+
+        stream.memset_zeros(&mut data).unwrap();
+        assert_eq!(stream.clone_dtoh(&data).unwrap(), [0; 4]);
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .unwrap();
+        stream.memcpy_htod(&[5u32; 4], &mut data).unwrap();
+        let graph = stream.end_capture(Flags(0)).unwrap().unwrap();
+        graph.launch().unwrap();
+        assert_eq!(stream.clone_dtoh(&data).unwrap(), [5; 4]);
+    }
+
+    /// A deferred error that is not the capture's own survives a capture that
+    /// ends normally.
+    #[test]
+    fn test_successful_capture_keeps_deferred_error() {
+        let ctx = CudaContext::new(0).unwrap();
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().unwrap();
+        let mut data = stream.clone_htod(&[1u32; 4]).unwrap();
+        stream.synchronize().unwrap();
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .unwrap();
+        stream.memset_zeros(&mut data).unwrap();
+        let deferred = DriverError(sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+        ctx.record_err::<()>(Err(deferred));
+        let graph = stream.end_capture(Flags(0)).unwrap();
+        assert!(graph.is_some());
+        assert_eq!(ctx.check_err(), Err(deferred));
     }
 
     #[test]
