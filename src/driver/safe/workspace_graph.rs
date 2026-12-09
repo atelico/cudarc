@@ -1,10 +1,9 @@
 //! Tracks typed graph capture dependencies on stream-owned cuBLAS workspaces.
 use super::{CudaEvent, CudaStream, DriverError};
 use crate::driver::{result, sys};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Owners = BTreeMap<usize, Arc<CudaStream>>;
@@ -165,6 +164,26 @@ pub(super) fn finish(
         ),
     };
     if !terminal {
+        // A failed end that leaves the stream capturing (a non-relaxed capture
+        // ended from the wrong thread) keeps its registration so the owning
+        // thread can still end it. Any other failure that ended the capture
+        // (e.g. CUDA_ERROR_ILLEGAL_STATE) produced no graph: retire the
+        // registration so the stream can capture again and the active count
+        // returns to zero. No graph references the collected owners.
+        let ended = match capture_id(stream) {
+            Ok(None) => true,
+            Ok(Some(other)) => other != id,
+            Err(_) => false,
+        };
+        if ended {
+            let released = owners.take();
+            *current = None;
+            drop(owners);
+            drop(current);
+            retire(id);
+            // Owner streams drop outside every registration lock.
+            drop(released);
+        }
         return graph.map(|handle| (handle, Vec::new()));
     }
     let collected = owners.take().ok_or_else(invalid_capture)?;
@@ -212,7 +231,7 @@ pub(super) struct JoinedWorkspaces {
     origin: Arc<CudaStream>,
     owners: Vec<(Arc<CudaStream>, CudaEvent)>,
     finished: CudaEvent,
-    failed: Cell<bool>,
+    failed: AtomicBool,
 }
 
 impl JoinedWorkspaces {
@@ -234,7 +253,7 @@ impl JoinedWorkspaces {
             origin: origin.clone(),
             owners,
             finished: origin.context().new_event(None)?,
-            failed: Cell::new(false),
+            failed: AtomicBool::new(false),
         }))
     }
 
@@ -271,7 +290,7 @@ impl JoinedWorkspaces {
         if ordered.is_err() {
             // A submitted graph may still touch the addresses. Stop managed work
             // on these streams and keep the owners alive if the graph is dropped.
-            self.failed.set(true);
+            self.failed.store(true, Ordering::Release);
             for stream in &streams {
                 stream.fail_blas_replay();
             }
@@ -282,7 +301,7 @@ impl JoinedWorkspaces {
 
 impl Drop for JoinedWorkspaces {
     fn drop(&mut self) {
-        if self.failed.get() {
+        if self.failed.load(Ordering::Acquire) {
             std::mem::forget(self.origin.clone());
             for (owner, _) in &self.owners {
                 std::mem::forget(owner.clone());

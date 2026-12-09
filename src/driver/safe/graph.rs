@@ -178,6 +178,13 @@ impl CudaGraph {
     }
 
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__GRAPH.html#group__CUDA__GRAPH_1g6b2dceb3901e71a390d2bd8b0491e471)
+    ///
+    /// With the `cublas` feature, launching into a stream that is itself
+    /// capturing (while a typed capture is registered), or into a graph whose
+    /// joined workspace streams are capturing, returns
+    /// `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` instead of recording the
+    /// launch: a nested launch would not carry the workspace ownership of
+    /// this graph into the outer capture.
     pub fn launch(&self) -> Result<(), DriverError> {
         self.stream.ctx.bind_to_thread()?;
         #[cfg(all(feature = "cublas", not(feature = "no-std")))]
