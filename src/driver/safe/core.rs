@@ -251,6 +251,9 @@ impl CudaContext {
     /// The context must already be valid and will be made current on the calling thread.
     /// On drop, calls `cuCtxDestroy_v2` instead of `cuDevicePrimaryCtxRelease`.
     ///
+    /// Allocations use `cuMemAlloc`: [`Self::has_async_alloc`] is `false`, whatever the
+    /// device supports.
+    ///
     /// # Safety
     ///
     /// - `cu_ctx` must be a valid CUDA context that was created (not yet destroyed).
@@ -262,18 +265,14 @@ impl CudaContext {
         cu_device: sys::CUdevice,
         cu_ctx: sys::CUcontext,
     ) -> Result<Arc<Self>, DriverError> {
-        let has_async_alloc = {
-            let memory_pools_supported = result::device::get_attribute(
-                cu_device,
-                sys::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED,
-            )?;
-            memory_pools_supported > 0
-        };
         let ctx = Arc::new(CudaContext {
             cu_device,
             cu_ctx,
             ordinal,
-            has_async_alloc,
+            // `cuMemAllocAsync` memory is not mapped for a CiG context on a Direct3D 12
+            // queue (driver 621.40): the first access faults and removes the renderer's
+            // device. `cuMemAlloc` memory works.
+            has_async_alloc: false,
             is_primary: false,
             num_streams: AtomicUsize::new(0),
             event_tracking: AtomicBool::new(true),
@@ -3380,6 +3379,7 @@ mod tests {
         let (cu_device, cu_ctx) = create_non_primary_context();
 
         let ctx = unsafe { CudaContext::from_raw_context(0, cu_device, cu_ctx) }.unwrap();
+        assert!(!ctx.has_async_alloc());
         assert!(!ctx.is_primary());
         // Verify the context is bound and usable.
         ctx.bind_to_thread().unwrap();
