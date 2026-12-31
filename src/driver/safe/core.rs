@@ -1,5 +1,9 @@
+#[cfg(not(feature = "no-std"))]
+use super::block_cache::BlockCache;
+#[cfg(not(feature = "no-std"))]
+use std::sync::Mutex;
 #[cfg(all(feature = "cublas", not(feature = "no-std")))]
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 
 use crate::driver::{
     result::{self, DriverError},
@@ -43,6 +47,10 @@ pub struct CudaContext {
     pub(crate) num_streams: AtomicUsize,
     pub(crate) event_tracking: AtomicBool,
     pub(crate) error_state: AtomicU32,
+    /// Reuses freed `cuMemAlloc` memory in stream order. Set for contexts from
+    /// [`CudaContext::from_raw_context()`], which cannot use `cuMemAllocAsync`.
+    #[cfg(not(feature = "no-std"))]
+    block_cache: Option<Mutex<BlockCache>>,
     #[cfg(feature = "allocation-census")]
     device_allocations: AtomicUsize,
 }
@@ -112,6 +120,8 @@ impl CudaContext {
             num_streams: AtomicUsize::new(0),
             event_tracking: AtomicBool::new(true),
             error_state: AtomicU32::new(0),
+            #[cfg(not(feature = "no-std"))]
+            block_cache: None,
             #[cfg(feature = "allocation-census")]
             device_allocations: AtomicUsize::new(0),
         });
@@ -186,6 +196,8 @@ impl CudaContext {
             num_streams: AtomicUsize::new(0),
             event_tracking: AtomicBool::new(true),
             error_state: AtomicU32::new(0),
+            #[cfg(not(feature = "no-std"))]
+            block_cache: None,
             #[cfg(feature = "allocation-census")]
             device_allocations: AtomicUsize::new(0),
         });
@@ -239,6 +251,8 @@ impl CudaContext {
             num_streams: AtomicUsize::new(0),
             event_tracking: AtomicBool::new(true),
             error_state: AtomicU32::new(0),
+            #[cfg(not(feature = "no-std"))]
+            block_cache: None,
             #[cfg(feature = "allocation-census")]
             device_allocations: AtomicUsize::new(0),
         });
@@ -252,7 +266,9 @@ impl CudaContext {
     /// On drop, calls `cuCtxDestroy_v2` instead of `cuDevicePrimaryCtxRelease`.
     ///
     /// Allocations use `cuMemAlloc`: [`Self::has_async_alloc`] is `false`, whatever the
-    /// device supports.
+    /// device supports. Freed memory is kept and reused in stream order, as
+    /// `cuMemFreeAsync` does, until [`CudaStream::release_cached_memory()`] or the
+    /// stream's drop; [`Self::set_cached_memory_threshold()`] limits what is kept.
     ///
     /// # Safety
     ///
@@ -277,6 +293,8 @@ impl CudaContext {
             num_streams: AtomicUsize::new(0),
             event_tracking: AtomicBool::new(true),
             error_state: AtomicU32::new(0),
+            #[cfg(not(feature = "no-std"))]
+            block_cache: Some(Mutex::default()),
             #[cfg(feature = "allocation-census")]
             device_allocations: AtomicUsize::new(0),
         });
@@ -301,6 +319,35 @@ impl CudaContext {
     /// over `cuMemAlloc` if this method returns `true`.
     pub fn has_async_alloc(&self) -> bool {
         self.has_async_alloc
+    }
+
+    /// Sets how many bytes of idle memory [`CudaStream::synchronize()`] leaves cached in a
+    /// context from [`Self::from_raw_context()`], like
+    /// `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` for a memory pool. The default, `u64::MAX`,
+    /// keeps everything. No effect on other contexts.
+    ///
+    /// ```ignore
+    /// context.set_cached_memory_threshold(0); // return freed memory at every synchronize
+    /// ```
+    #[cfg(not(feature = "no-std"))]
+    pub fn set_cached_memory_threshold(&self, bytes: u64) {
+        if let Some(cache) = &self.block_cache {
+            lock_cache(cache).set_release_threshold(bytes);
+        }
+    }
+
+    /// Device memory a context from [`Self::from_raw_context()`] holds, in bytes:
+    /// `(from the driver, in use by slices)`. `None` for other contexts.
+    ///
+    /// ```ignore
+    /// let (held, used) = context.cached_memory_usage().unwrap();
+    /// assert!(held >= used);
+    /// ```
+    #[cfg(not(feature = "no-std"))]
+    pub fn cached_memory_usage(&self) -> Option<(usize, usize)> {
+        self.block_cache
+            .as_ref()
+            .map(|cache| lock_cache(cache).usage())
     }
 
     /// Whether this device is an integrated GPU (`CU_DEVICE_ATTRIBUTE_INTEGRATED`),
@@ -738,6 +785,9 @@ impl Drop for CudaStream {
             self.release_workspace_allocations();
         }
 
+        #[cfg(not(feature = "no-std"))]
+        self.ctx.record_err(self.release_cached_memory());
+
         if !self.owned {
             return;
         }
@@ -982,10 +1032,11 @@ impl CudaStream {
     }
 
     fn release_workspace_allocations(&mut self) {
-        let allocations = self
-            .workspace_allocations
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner());
+        let allocations = std::mem::take(
+            self.workspace_allocations
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         if allocations.is_empty() {
             return;
         }
@@ -1002,7 +1053,10 @@ impl CudaStream {
                 return;
             }
         }
-        for (pointer, sync_owned) in allocations.drain(..) {
+        for (pointer, sync_owned) in allocations {
+            if !sync_owned && self.recycle(pointer) {
+                continue;
+            }
             self.ctx.record_err(unsafe {
                 if sync_owned || !has_async {
                     result::free_sync(pointer)
@@ -1055,7 +1109,15 @@ impl CudaStream {
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html#group__CUDA__STREAM_1g15e49dd91ec15991eb7c0a741beb7dad)
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.ctx.bind_to_thread()?;
-        unsafe { result::stream::synchronize(self.cu_stream) }
+        unsafe { result::stream::synchronize(self.cu_stream) }?;
+        #[cfg(not(feature = "no-std"))]
+        if let Some(cache) = &self.ctx.block_cache {
+            let has_excess = lock_cache(cache).exceeds_release_threshold(self.cache_key());
+            if has_excess {
+                return self.release_cached_memory();
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new [CudaEvent] and records the current work in the stream to the event.
@@ -1141,6 +1203,10 @@ impl<T> Drop for CudaSlice<T> {
                 result::free_async(self.cu_device_ptr, self.stream.cu_stream)
             });
         } else {
+            #[cfg(not(feature = "no-std"))]
+            if self.stream.recycle(self.cu_device_ptr) {
+                return;
+            }
             ctx.record_err(self.stream.synchronize());
             ctx.record_err(unsafe { result::free_sync(self.cu_device_ptr) });
         }
@@ -1871,6 +1937,134 @@ impl<T> HostSlice<T> for PinnedHostSlice<T> {
     }
 }
 
+#[cfg(not(feature = "no-std"))]
+fn lock_cache(cache: &Mutex<BlockCache>) -> std::sync::MutexGuard<'_, BlockCache> {
+    cache.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(feature = "no-std")]
+impl CudaStream {
+    unsafe fn malloc_cached_or_sync(&self, bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {
+        result::malloc_sync(bytes)
+    }
+}
+
+#[cfg(not(feature = "no-std"))]
+impl CudaStream {
+    fn cache_key(&self) -> usize {
+        self.cu_stream as usize
+    }
+
+    /// Memory for a context without `cuMemAllocAsync`: a block this stream freed when the
+    /// context keeps a cache, else new memory from `cuMemAlloc`. An empty request in a
+    /// context with a cache is the null address, which [`Self::recycle`] accepts.
+    unsafe fn malloc_cached_or_sync(&self, bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {
+        let Some(cache) = &self.ctx.block_cache else {
+            return result::malloc_sync(bytes);
+        };
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let mut cache = lock_cache(cache);
+        if let Some(address) = cache.allocate(self.cache_key(), bytes) {
+            return Ok(address);
+        }
+        let mut segment_size = BlockCache::segment_size(bytes);
+        let segment = match result::malloc_sync(segment_size) {
+            Ok(address) => address,
+            Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => {
+                // Idle memory of every stream may be what is missing. No spare room
+                // in the new segment either.
+                result::ctx::synchronize()?;
+                for address in cache.take_idle_segments(None) {
+                    result::free_sync(address)?;
+                }
+                segment_size = BlockCache::exact_segment_size(bytes);
+                result::malloc_sync(segment_size)?
+            }
+            Err(error) => return Err(error),
+        };
+        cache.add_segment(self.cache_key(), segment, segment_size);
+        cache
+            .allocate(self.cache_key(), bytes)
+            .ok_or(DriverError(sys::CUresult::CUDA_ERROR_UNKNOWN))
+    }
+
+    /// Returns `address` to the context's cache without waiting for the GPU, or `false`
+    /// when it did not come from there.
+    ///
+    /// Freeing a block during a capture that did not allocate it is an error on the
+    /// context, as `cuMemFree` is: the graph may use the block at every launch, after
+    /// someone else got it.
+    pub(super) fn recycle(&self, address: sys::CUdeviceptr) -> bool {
+        let Some(cache) = &self.ctx.block_cache else {
+            return false;
+        };
+        if address == 0 {
+            return true;
+        }
+        let Some(owner) = lock_cache(cache).stream_of(address) else {
+            return false;
+        };
+        self.ctx.record_err(self.ctx.bind_to_thread());
+        if owner != self.cache_key() {
+            // Another stream used it last (see `CudaStream::upgrade_device_ptr`).
+            self.ctx
+                .record_err(unsafe { result::stream::synchronize(self.cu_stream) });
+        }
+        if unsafe { result::stream::is_capturing(self.cu_stream) }
+            != Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+            && !lock_cache(cache).is_captured(self.cache_key(), address)
+        {
+            self.ctx.record_err::<()>(Err(DriverError(
+                sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+            )));
+        }
+        lock_cache(cache).release(address);
+        true
+    }
+
+    /// Makes the graph being captured an owner of the blocks this stream allocates.
+    pub(super) fn begin_captured_blocks(&self) {
+        if let Some(cache) = &self.ctx.block_cache {
+            lock_cache(cache).begin_capture(self.cache_key());
+        }
+    }
+
+    /// The blocks allocated since [`Self::begin_captured_blocks`], each to be passed to
+    /// [`Self::recycle`] when the graph is gone.
+    pub(super) fn end_captured_blocks(&self) -> Vec<sys::CUdeviceptr> {
+        self.ctx
+            .block_cache
+            .as_ref()
+            .map(|cache| lock_cache(cache).end_capture(self.cache_key()))
+            .unwrap_or_default()
+    }
+
+    /// Waits for this stream, then returns to the driver the memory that slices of it
+    /// have freed. For contexts from [`CudaContext::from_raw_context()`], which keep that
+    /// memory for reuse; no effect in other contexts, whose memory pool has
+    /// `cuMemPoolTrimTo`.
+    ///
+    /// ```ignore
+    /// drop(slice);
+    /// stream.release_cached_memory()?; // other processes can now use its memory
+    /// ```
+    pub fn release_cached_memory(&self) -> Result<(), DriverError> {
+        let Some(cache) = &self.ctx.block_cache else {
+            return Ok(());
+        };
+        self.ctx.bind_to_thread()?;
+        // Held across the wait: a block freed after it could still be in use.
+        let mut cache = lock_cache(cache);
+        unsafe { result::stream::synchronize(self.cu_stream) }?;
+        for address in cache.take_idle_segments(Some(self.cache_key())) {
+            unsafe { result::free_sync(address) }?;
+        }
+        Ok(())
+    }
+}
+
 impl CudaStream {
     /// Allocates an empty [CudaSlice] with 0 length.
     pub fn null<T>(self: &Arc<Self>) -> Result<CudaSlice<T>, result::DriverError> {
@@ -1878,7 +2072,7 @@ impl CudaStream {
         let cu_device_ptr = if self.ctx.has_async_alloc {
             unsafe { result::malloc_async(self.cu_stream, 0) }?
         } else {
-            unsafe { result::malloc_sync(0) }?
+            unsafe { self.malloc_cached_or_sync(0) }?
         };
         Ok(CudaSlice {
             cu_device_ptr,
@@ -1916,7 +2110,7 @@ impl CudaStream {
                 Err(e) => return Err(e),
             }
         } else {
-            (result::malloc_sync(bytesize)?, false)
+            (self.malloc_cached_or_sync(bytesize)?, false)
         };
         #[cfg(feature = "allocation-census")]
         self.ctx.record_device_allocation(bytesize);
@@ -3385,6 +3579,147 @@ mod tests {
         ctx.bind_to_thread().unwrap();
         // Drop should call cuCtxDestroy_v2, not primary_ctx::release.
         drop(ctx);
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "cuda-11040",
+        feature = "cuda-11050",
+        feature = "cuda-11060",
+        feature = "cuda-11070",
+        feature = "cuda-11080",
+        feature = "cuda-12000",
+        feature = "cuda-12010",
+        feature = "cuda-12020",
+        feature = "cuda-12030",
+        feature = "cuda-12040",
+        feature = "cuda-12050",
+        feature = "cuda-12060",
+        feature = "cuda-12080",
+        feature = "cuda-12090",
+    ))]
+    fn test_raw_context_reuses_freed_memory() {
+        let (cu_device, cu_ctx) = create_non_primary_context();
+        let ctx = unsafe { CudaContext::from_raw_context(0, cu_device, cu_ctx) }.unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let len = 8 << 20;
+
+        let first = stream.alloc_zeros::<u8>(len).unwrap();
+        let address = first.cu_device_ptr;
+        drop(first);
+        // The stream orders the zeroing of the second slice after that of the first.
+        let second = stream.clone_htod(&std::vec![7u8; len]).unwrap();
+        assert_eq!(second.cu_device_ptr, address);
+        assert_eq!(stream.clone_dtoh(&second).unwrap(), std::vec![7u8; len]);
+        assert_eq!(ctx.cached_memory_usage().unwrap().1, len);
+
+        // Empty slices need no memory and no wait.
+        drop(stream.null::<u8>().unwrap());
+
+        drop(second);
+        let (held, used) = ctx.cached_memory_usage().unwrap();
+        assert!(held >= len && used == 0);
+        stream.release_cached_memory().unwrap();
+        assert_eq!(ctx.cached_memory_usage(), Some((0, 0)));
+
+        ctx.set_cached_memory_threshold(0);
+        drop(stream.alloc_zeros::<u8>(len).unwrap());
+        stream.synchronize().unwrap();
+        assert_eq!(ctx.cached_memory_usage(), Some((0, 0)));
+        ctx.check_err().unwrap();
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "cuda-11040",
+        feature = "cuda-11050",
+        feature = "cuda-11060",
+        feature = "cuda-11070",
+        feature = "cuda-11080",
+        feature = "cuda-12000",
+        feature = "cuda-12010",
+        feature = "cuda-12020",
+        feature = "cuda-12030",
+        feature = "cuda-12040",
+        feature = "cuda-12050",
+        feature = "cuda-12060",
+        feature = "cuda-12080",
+        feature = "cuda-12090",
+    ))]
+    fn test_raw_context_refuses_frees_during_capture() {
+        let (cu_device, cu_ctx) = create_non_primary_context();
+        let ctx = unsafe { CudaContext::from_raw_context(0, cu_device, cu_ctx) }.unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let slice = stream.alloc_zeros::<u8>(1024).unwrap();
+        stream.synchronize().unwrap();
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .unwrap();
+        drop(stream.null::<u8>().unwrap());
+        drop(stream.alloc_zeros::<u8>(1024).unwrap());
+        ctx.check_err().unwrap();
+        drop(slice);
+        assert_eq!(
+            ctx.check_err().unwrap_err().0,
+            sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED
+        );
+        let _ = stream.end_capture(
+            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "cuda-11040",
+        feature = "cuda-11050",
+        feature = "cuda-11060",
+        feature = "cuda-11070",
+        feature = "cuda-11080",
+        feature = "cuda-12000",
+        feature = "cuda-12010",
+        feature = "cuda-12020",
+        feature = "cuda-12030",
+        feature = "cuda-12040",
+        feature = "cuda-12050",
+        feature = "cuda-12060",
+        feature = "cuda-12080",
+        feature = "cuda-12090",
+    ))]
+    fn test_raw_context_graph_keeps_the_memory_it_captured() {
+        let (cu_device, cu_ctx) = create_non_primary_context();
+        let ctx = unsafe { CudaContext::from_raw_context(0, cu_device, cu_ctx) }.unwrap();
+        // One stream; no waits on events recorded outside the capture.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().unwrap();
+        let mut input = stream.clone_htod(&[1u32; 256]).unwrap();
+        let mut output = stream.alloc_zeros::<u32>(256).unwrap();
+        stream.synchronize().unwrap();
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .unwrap();
+        let temporary = input.try_clone().unwrap();
+        let temporary_address = temporary.cu_device_ptr;
+        stream.memcpy_dtod(&temporary, &mut output).unwrap();
+        drop(temporary);
+        let graph = stream
+            .end_capture(sys::CUgraphInstantiate_flags(0))
+            .unwrap()
+            .unwrap();
+        ctx.check_err().unwrap();
+
+        // Anyone given the temporary's memory would see it overwritten by the replay.
+        let bystander = stream.clone_htod(&[9u32; 256]).unwrap();
+        assert_ne!(bystander.cu_device_ptr, temporary_address);
+        stream.memcpy_htod(&[5u32; 256], &mut input).unwrap();
+        graph.launch().unwrap();
+        assert_eq!(stream.clone_dtoh(&output).unwrap(), [5; 256]);
+        assert_eq!(stream.clone_dtoh(&bystander).unwrap(), [9; 256]);
+
+        drop(graph);
+        let reused = stream.alloc_zeros::<u32>(256).unwrap();
+        assert_eq!(reused.cu_device_ptr, temporary_address);
+        ctx.check_err().unwrap();
     }
 
     #[test]

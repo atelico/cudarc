@@ -1,5 +1,7 @@
 //! Safe abstractions over [crate::driver::result] provided by [CudaSlice], [CudaContext], [CudaStream], and more.
 
+#[cfg(not(feature = "no-std"))]
+mod block_cache;
 pub(crate) mod core;
 pub(crate) mod external_memory;
 pub(crate) mod graph;
