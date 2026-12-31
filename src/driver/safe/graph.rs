@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(not(feature = "no-std"))]
+use std::vec::Vec;
 
 use crate::driver::{result, sys};
 
@@ -25,6 +27,10 @@ pub struct CudaGraph {
     stream: Arc<CudaStream>,
     #[cfg(all(feature = "cublas", not(feature = "no-std")))]
     workspace: Option<super::workspace_graph::JoinedWorkspaces>,
+    /// Memory the captured work allocated, in a context without `cuMemAllocAsync`, which
+    /// would have recorded it as memory nodes. Every launch uses it.
+    #[cfg(not(feature = "no-std"))]
+    captured_blocks: Vec<sys::CUdeviceptr>,
 }
 
 impl Drop for CudaGraph {
@@ -39,6 +45,12 @@ impl Drop for CudaGraph {
         let cu_graph = std::mem::replace(&mut self.cu_graph, std::ptr::null_mut());
         if !cu_graph.is_null() {
             ctx.record_err(unsafe { result::graph::destroy(cu_graph) });
+        }
+
+        // Later work on the stream runs after the launches that used them.
+        #[cfg(not(feature = "no-std"))]
+        for address in std::mem::take(&mut self.captured_blocks) {
+            self.stream.recycle(address);
         }
     }
 }
@@ -60,6 +72,8 @@ impl CudaStream {
             }
             return Err(error);
         }
+        #[cfg(not(feature = "no-std"))]
+        self.begin_captured_blocks();
         Ok(())
     }
 
@@ -78,7 +92,19 @@ impl CudaStream {
         flags: sys::CUgraphInstantiate_flags,
     ) -> Result<Option<CudaGraph>, DriverError> {
         let deferred = self.ctx.check_err().err();
-        let ended = self.end_bound_capture(flags);
+        #[cfg_attr(feature = "no-std", allow(unused_mut))]
+        let mut ended = self.end_bound_capture(flags);
+        #[cfg(not(feature = "no-std"))]
+        {
+            let captured_blocks = self.end_captured_blocks();
+            if let Ok(Some(graph)) = &mut ended {
+                graph.captured_blocks = captured_blocks;
+            } else {
+                for address in captured_blocks {
+                    self.recycle(address);
+                }
+            }
+        }
         if let Some(earlier) = deferred {
             if ended.is_ok() || !is_capture_error(earlier) {
                 self.ctx.record_err::<()>(Err(earlier));
@@ -122,6 +148,8 @@ impl CudaStream {
             stream: self.clone(),
             #[cfg(all(feature = "cublas", not(feature = "no-std")))]
             workspace,
+            #[cfg(not(feature = "no-std"))]
+            captured_blocks: Vec::new(),
         }))
     }
 
@@ -211,6 +239,8 @@ impl CudaGraph {
         core::mem::swap(&mut self.cu_graph, &mut replacement.cu_graph);
         #[cfg(all(feature = "cublas", not(feature = "no-std")))]
         core::mem::swap(&mut self.workspace, &mut replacement.workspace);
+        #[cfg(not(feature = "no-std"))]
+        core::mem::swap(&mut self.captured_blocks, &mut replacement.captured_blocks);
         Ok(())
     }
 
